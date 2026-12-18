@@ -56,6 +56,28 @@ Claude Desktop: same idea, add a second `mcpServers` entry with its own name and
 
 Each account gets its own config file (so its own file permissions and blast radius) and its own set of tool names (`mcp__proton-mail-work__search_emails` vs. `mcp__proton-mail-personal__search_emails`) — no shared state between them, and no extra "which account" parameter to pass on every call.
 
+### Plain IMAP accounts (iCloud Mail)
+
+The same server talks to any IMAP/SMTP provider. For iCloud Mail, with an app-specific password from account.apple.com (`tools/ask_icloud_password.py` asks for it in a hidden macOS dialog and writes the config, chmod 600):
+
+```json
+{
+  "server_name": "mail-icloud",
+  "email": "you@icloud.com",
+  "from": "you@your-domain.com",
+  "aliases": ["you@your-domain.com", "you@icloud.com"],
+  "imap_host": "imap.mail.me.com", "imap_port": 993, "imap_ssl": true,
+  "smtp_host": "smtp.mail.me.com", "smtp_port": 587, "smtp_starttls": true,
+  "tls_verify": true,
+  "folders": {"all": ["INBOX", "Archive", "Sent Messages"], "drafts": "Drafts", "trash": "Deleted Messages"}
+}
+```
+
+- `smtp_starttls`: iCloud only takes STARTTLS on 587. The envelope sender is the From address, so a custom-domain alias passes SPF/DKIM/DMARC.
+- `folders.all` as a list: iCloud has no all-mail folder, so the default search (`All Mail`) runs over each listed folder and merges the results newest-first. Each result carries its `folder`, which `get_email`, replies and moves need with the uid.
+
+`tools/copy_proton_to_icloud.py` copies a Proton mailbox (through Bridge, read-only) into such an account: idempotent by Message-ID, safe to re-run, `--shard i/n` for parallel workers, `--src-login` for an address mailbox in Bridge split mode. `tools/run_copy.sh` re-runs a shard until a pass ends clean (network drops, Bridge restarts). Messages over iCloud's size limit stay on Proton and are listed in `tools/logs/toobig-*.tsv`.
+
 ## Tools
 
 | Tool | Read-only | Notes |

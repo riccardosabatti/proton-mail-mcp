@@ -47,6 +47,7 @@ SERVER_VERSION = "1.0.0"
 MAX_SEARCH_LIMIT = 100
 DEFAULT_SEARCH_LIMIT = 20
 DEFAULT_SEARCH_FOLDER = "All Mail"
+SEARCH_ALL_FOLDERS = []  # set from folders.all when it is a list (servers with no all-mail folder)
 DRAFTS_FOLDER = "Drafts"
 TRASH_FOLDER = "Trash"
 DEFAULT_MAX_BODY_CHARS = 6000
@@ -86,7 +87,13 @@ def load_config():
     # Folder names differ per server (Gmail: "[Gmail]/Tutti i messaggi", "[Gmail]/Bozze"
     # ... in the account's language): `folders` in the config overrides Bridge's.
     folders = cfg.get("folders") or {}
-    DEFAULT_SEARCH_FOLDER = folders.get("all", DEFAULT_SEARCH_FOLDER)
+    all_folder = folders.get("all", DEFAULT_SEARCH_FOLDER)
+    # A server with no all-mail folder (iCloud) lists the folders to search instead:
+    # the default search ("All Mail") then runs over each and merges by date.
+    if isinstance(all_folder, list):
+        SEARCH_ALL_FOLDERS[:] = all_folder
+        all_folder = "All Mail"
+    DEFAULT_SEARCH_FOLDER = all_folder
     DRAFTS_FOLDER = folders.get("drafts", DRAFTS_FOLDER)
     TRASH_FOLDER = folders.get("trash", TRASH_FOLDER)
     SERVER_NAME = cfg.get("server_name", SERVER_NAME)
@@ -235,7 +242,8 @@ def _uid_search_plain(conn, criteria):
     status, data = conn.uid("SEARCH", None, *criteria)
     if status != "OK":
         raise RuntimeError(f"IMAP SEARCH failed: {data}")
-    return {u.decode() for u in data[0].split()}
+    # iCloud answers a search with no hits in an empty folder as [None], not [b""].
+    return {u.decode() for u in (data[0] or b"").split()}
 
 
 def _uid_search_literal(conn, keyword, value):
@@ -246,7 +254,7 @@ def _uid_search_literal(conn, keyword, value):
     status, data = conn.uid("SEARCH", "CHARSET", "UTF-8", keyword)
     if status != "OK":
         raise RuntimeError(f"IMAP SEARCH {keyword} failed: {data}")
-    return {u.decode() for u in data[0].split()}
+    return {u.decode() for u in (data[0] or b"").split()}
 
 
 def _addr_list(*values):
@@ -420,6 +428,36 @@ def imap_search(
             conn.logout()
         except Exception:
             pass
+
+
+def imap_search_all(cfg, _folder, *filters):
+    """The "All Mail" search on a server without an all-mail folder: the same search in
+    each folder of SEARCH_ALL_FOLDERS, merged newest-first. Every result carries its
+    folder, which get_email/reply/move need with its uid (uids are per folder)."""
+    *rest, has_attachment, scan_cap, limit, offset = filters
+    limit = max(1, min(limit or DEFAULT_SEARCH_LIMIT, MAX_SEARCH_LIMIT))
+    offset = max(0, offset or 0)
+    merged, total, capped, skipped = [], 0, False, []
+    for folder in SEARCH_ALL_FOLDERS:
+        try:
+            r = imap_search(cfg, folder, *rest, has_attachment, scan_cap, min(offset + limit, MAX_SEARCH_LIMIT), 0)
+        except RuntimeError as e:  # a listed folder that doesn't exist (yet): search the others
+            if "cannot open folder" not in str(e):
+                raise
+            skipped.append(folder)
+            continue
+        for item in r["results"]:
+            item["folder"] = folder
+            merged.append(item)
+        total = None if (total is None or r["total_matched"] is None) else total + r["total_matched"]
+        capped = capped or r["scan_capped"]
+    merged.sort(key=lambda m: _parse_date(m.get("date")), reverse=True)
+    return {
+        "folder": "All Mail (" + ", ".join(f for f in SEARCH_ALL_FOLDERS if f not in skipped) + ")",
+        "results": merged[offset : offset + limit],
+        "total_matched": total,
+        "scan_capped": capped,
+    }
 
 
 def _strip_html(h):
@@ -645,7 +683,7 @@ def imap_unread_count(cfg, folder):
         status, data = conn.uid("SEARCH", None, "UNSEEN")
         if status != "OK":
             raise RuntimeError(f"IMAP SEARCH failed: {data}")
-        return {"folder": folder, "unread": len(data[0].split())}
+        return {"folder": folder, "unread": len((data[0] or b"").split())}
     finally:
         try:
             conn.logout()
@@ -895,6 +933,14 @@ def _smtp_deliver(cfg, msg, all_recipients):
             code, resp = server.docmd("AUTH", "XOAUTH2 " + base64.b64encode(_xoauth2(cfg).encode()).decode())
             if code != 235:
                 raise RuntimeError(f"SMTP XOAUTH2 failed: {code} {resp[:200]!r}")
+            server.sendmail(parseaddr(msg["From"])[1] or _from_addr(cfg), all_recipients, msg.as_string())
+        return
+    if cfg.get("smtp_starttls"):  # iCloud: STARTTLS on 587 only, app-specific password
+        with smtplib.SMTP(cfg["smtp_host"], cfg["smtp_port"], timeout=CONNECT_TIMEOUT) as server:
+            server.starttls(context=ctx)
+            server.ehlo()
+            server.login(cfg["email"], cfg["bridge_password"])
+            # Envelope sender = the From address (a custom-domain alias), not the login.
             server.sendmail(parseaddr(msg["From"])[1] or _from_addr(cfg), all_recipients, msg.as_string())
         return
     with smtplib.SMTP_SSL(cfg["smtp_host"], cfg["smtp_port"], context=ctx, timeout=CONNECT_TIMEOUT) as server:
@@ -1564,9 +1610,13 @@ def dispatch_tool(cfg, name, args):
     if name == "list_folders":
         return imap_folder_list(cfg)
     if name == "search_emails":
-        return imap_search(
+        folder = args.get("folder", DEFAULT_SEARCH_FOLDER)
+        search = imap_search
+        if SEARCH_ALL_FOLDERS and folder == "All Mail":
+            search = imap_search_all
+        return search(
             cfg,
-            args.get("folder", DEFAULT_SEARCH_FOLDER),
+            folder,
             args.get("text"),
             args.get("from_addr"),
             args.get("to_addr"),
